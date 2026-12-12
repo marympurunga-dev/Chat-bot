@@ -13,10 +13,11 @@
 //   WA_APP_SECRET                                 (recommended: checks the request really comes from Meta)
 //   ZP_BRIDGE_GROUP   group number, e.g. 12 for chat "g:12"   (optional: turns on "group <message>")
 //   ZP_BRIDGE_SENDER  phone of a Zanply member of that group, e.g. +254712345678 (the bot posts as this member)
-//   AI_API_KEY        key from your AI provider (turns the AI on)
-//   AI_MODEL          model name from the provider's dashboard (default grok-3-mini; check it still exists)
+//   AI_API_KEY        key from your AI provider (turns the AI on). This ONE is enough: a gsk_ key (Groq) or an xai- key (xAI Grok)
+//                     automatically gets the right URL and a default model.
+//   AI_MODEL          optional, only to pick a different model (defaults: Groq llama-3.1-8b-instant, xAI grok-3-mini)
 //   AI_PROVIDER       'openai' (default: Grok, OpenAI, Groq, etc.) or 'anthropic' (Claude)
-//   AI_API_URL        optional, only if you use a provider other than xAI Grok
+//   AI_API_URL        optional, only for a provider other than Groq or xAI
 //   AI_SYSTEM         optional, the bot's instructions
 //   DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME   (already set for chat.js)
 const crypto = require('crypto');
@@ -81,7 +82,9 @@ async function postToGroup(text, label) {
 const aiOn = () => !!process.env.AI_API_KEY;
 const SYSTEM = process.env.AI_SYSTEM || 'You are the Zanply assistant on WhatsApp. Zanply is a chat app with channels and groups. Reply briefly and clearly in the language the person writes in. Plain text only, no markdown tables. If you are not sure, say so.';
 async function aiReply(userText) {
-  const key = process.env.AI_API_KEY, model = process.env.AI_MODEL || 'grok-3-mini';
+  const key = process.env.AI_API_KEY;
+  const groq = /^gsk_/.test(key || ''); // Groq keys start with gsk_, xAI Grok keys with xai-
+  const model = process.env.AI_MODEL || (groq ? 'llama-3.1-8b-instant' : 'grok-3-mini');
   const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 25000);
   try {
     let url, headers, payload, pick;
@@ -91,7 +94,7 @@ async function aiReply(userText) {
       payload = { model, max_tokens: 500, system: SYSTEM, messages: [{ role: 'user', content: userText }] };
       pick = (j) => j && j.content && j.content[0] && j.content[0].text;
     } else {
-      url = process.env.AI_API_URL || 'https://api.x.ai/v1/chat/completions';
+      url = process.env.AI_API_URL || (groq ? 'https://api.groq.com/openai/v1/chat/completions' : 'https://api.x.ai/v1/chat/completions');
       headers = { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' };
       payload = { model, max_tokens: 500, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: userText }] };
       pick = (j) => j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
@@ -132,7 +135,6 @@ async function statusPage(res) {
   out.push('ENVIRONMENT VARIABLES (set in this Vercel project?)');
   need.concat(['AI_API_URL', 'AI_MODEL', 'AI_PROVIDER', 'WA_APP_SECRET', 'WA_WABA_ID', 'ZP_BRIDGE_GROUP', 'ZP_BRIDGE_SENDER', 'DB_HOST']).forEach((k) => out.push('  ' + k + ': ' + (has(k) ? 'yes' : 'NO' + (need.includes(k) ? '  <-- required' : ''))));
   need.forEach((k) => { if (!has(k)) problems.push(k + ' is not set in this project (variables are not shared between Vercel projects), or you have not redeployed since adding it.'); });
-  if (has('AI_API_KEY') && !has('AI_API_URL') && /^gsk_/.test(E.AI_API_KEY)) problems.push('Your key starts with gsk_ (Groq) but AI_API_URL is not set, so the bot is calling xAI. Set AI_API_URL=https://api.groq.com/openai/v1/chat/completions');
 
   out.push('', 'WHATSAPP NUMBER');
   if (has('WA_TOKEN') && has('WA_PHONE_ID')) {
