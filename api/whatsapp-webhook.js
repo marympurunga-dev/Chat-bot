@@ -33,6 +33,10 @@ function db() {
   return pool;
 }
 
+// what happened recently (kept in memory while the server instance is warm); shown by the status page
+const events = []; const state = { aiErr: '' };
+function log(kind, info) { events.unshift({ at: new Date().toISOString().slice(11, 19) + 'Z', kind, info: String(info).slice(0, 200) }); events.length = Math.min(events.length, 25); }
+
 const MENU = 'Hi, I am the Zanply bot.\n\nSend one of these:\n*menu* - show this list\n*app* - get the Zanply link\n*group your message* - post your message in the Zanply group';
 const bridgeOn = () => !!(process.env.ZP_BRIDGE_GROUP && process.env.ZP_BRIDGE_SENDER && process.env.DB_HOST);
 
@@ -48,7 +52,7 @@ async function reply(to, text) {
     headers: { Authorization: 'Bearer ' + process.env.WA_TOKEN, 'Content-Type': 'application/json' },
     body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body: String(text).slice(0, 4000) } })
   });
-  if (!r.ok) console.error('WA send failed', r.status, (await r.text()).slice(0, 300));
+  if (!r.ok) { const t = (await r.text()).slice(0, 300); console.error('WA send failed', r.status, t); log('SEND FAILED', r.status + ' ' + t); } else log('replied', 'to ' + to);
 }
 
 async function seenBefore(id) {
@@ -94,9 +98,10 @@ async function aiReply(userText) {
     }
     const r = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal: ctl.signal });
     const txt = await r.text(); let j = null; try { j = JSON.parse(txt); } catch (e) {}
-    if (!r.ok) { console.error('AI error', r.status, txt.slice(0, 300)); return null; }
+    if (!r.ok) { console.error('AI error', r.status, txt.slice(0, 300)); state.aiErr = r.status + ' ' + txt.slice(0, 200); log('AI FAILED', state.aiErr); return null; }
+    state.aiErr = '';
     const out = pick(j); return out ? String(out).trim().slice(0, 1500) : null;
-  } catch (e) { console.error('AI failed', e && e.name); return null; }
+  } catch (e) { console.error('AI failed', e && e.name); state.aiErr = String(e && e.message || e); log('AI FAILED', state.aiErr); return null; }
   finally { clearTimeout(timer); }
 }
 
@@ -118,10 +123,63 @@ async function handle(m, name) {
   return reply(m.from, 'I did not understand that.\n\n' + MENU);
 }
 
+
+// ---- status page: https://YOUR-BOT.vercel.app/api/whatsapp-webhook?status=1&key=YOUR_WA_VERIFY_TOKEN ----
+async function statusPage(res) {
+  const E = process.env, out = [], problems = [];
+  const has = (k) => !!E[k];
+  const need = ['WA_TOKEN', 'WA_PHONE_ID', 'WA_VERIFY_TOKEN', 'AI_API_KEY'];
+  out.push('ENVIRONMENT VARIABLES (set in this Vercel project?)');
+  need.concat(['AI_API_URL', 'AI_MODEL', 'AI_PROVIDER', 'WA_APP_SECRET', 'WA_WABA_ID', 'ZP_BRIDGE_GROUP', 'ZP_BRIDGE_SENDER', 'DB_HOST']).forEach((k) => out.push('  ' + k + ': ' + (has(k) ? 'yes' : 'NO' + (need.includes(k) ? '  <-- required' : ''))));
+  need.forEach((k) => { if (!has(k)) problems.push(k + ' is not set in this project (variables are not shared between Vercel projects), or you have not redeployed since adding it.'); });
+  if (has('AI_API_KEY') && !has('AI_API_URL') && /^gsk_/.test(E.AI_API_KEY)) problems.push('Your key starts with gsk_ (Groq) but AI_API_URL is not set, so the bot is calling xAI. Set AI_API_URL=https://api.groq.com/openai/v1/chat/completions');
+
+  out.push('', 'WHATSAPP NUMBER');
+  if (has('WA_TOKEN') && has('WA_PHONE_ID')) {
+    try {
+      const r = await fetch('https://graph.facebook.com/v21.0/' + E.WA_PHONE_ID + '?fields=display_phone_number,status,quality_rating', { headers: { Authorization: 'Bearer ' + E.WA_TOKEN } });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) out.push('  ' + j.display_phone_number + ' status=' + j.status + ' quality=' + j.quality_rating);
+      else { out.push('  Meta refused: ' + ((j.error && j.error.message) || r.status)); problems.push('WA_TOKEN or WA_PHONE_ID is wrong or expired: ' + ((j.error && j.error.message) || r.status)); }
+    } catch (e) { out.push('  could not reach Meta: ' + e.message); }
+  } else out.push('  skipped (WA_TOKEN or WA_PHONE_ID missing)');
+
+  out.push('', 'WEBHOOK SUBSCRIPTION (is your app connected to the WhatsApp account?)');
+  if (has('WA_TOKEN') && has('WA_WABA_ID')) {
+    try {
+      const r = await fetch('https://graph.facebook.com/v21.0/' + E.WA_WABA_ID + '/subscribed_apps', { headers: { Authorization: 'Bearer ' + E.WA_TOKEN } });
+      const j = await r.json().catch(() => ({}));
+      const apps = (j.data || []).map((a) => (a.whatsapp_business_api_data && a.whatsapp_business_api_data.name) || a.name || a.id);
+      if (!r.ok) out.push('  Meta refused: ' + ((j.error && j.error.message) || r.status));
+      else if (!apps.length) { out.push('  NO app is subscribed'); problems.push('No app is subscribed to your WhatsApp account, so Meta sends this bot nothing. Subscribe it (POST /WABA_ID/subscribed_apps).'); }
+      else out.push('  subscribed apps: ' + apps.join(', '));
+    } catch (e) { out.push('  could not reach Meta: ' + e.message); }
+  } else out.push('  skipped (add WA_WABA_ID = 1042489854812166 to check this)');
+
+  out.push('', 'AI');
+  if (has('AI_API_KEY')) {
+    const t = await aiReply('Reply with the single word: ok');
+    out.push('  ' + (t ? 'working, it answered: ' + t.slice(0, 40) : 'FAILED: ' + (state.aiErr || 'no answer')));
+    if (!t) problems.push('The AI call fails: ' + (state.aiErr || 'no answer') + '. Check AI_API_KEY, AI_API_URL and AI_MODEL.');
+  } else out.push('  skipped (AI_API_KEY missing)');
+
+  out.push('', 'MESSAGES SEEN BY THIS BOT (newest first, cleared when the server restarts)');
+  if (!events.length) out.push('  nothing yet');
+  events.forEach((e) => out.push('  ' + e.at + '  ' + e.kind + '  ' + e.info));
+  if (!events.some((e) => e.kind === 'POST')) problems.push('No message from Meta has reached this bot. Check: Meta callback URL is this project\'s /api/whatsapp-webhook, the app is Live, "messages" is ticked under Webhook fields, and the WhatsApp account is subscribed.');
+  events.filter((e) => e.kind === 'POST' && /bad signature/i.test(e.info)).length && problems.push('Meta messages arrive but fail the signature check. Delete WA_APP_SECRET or use the app secret from Meta Basic settings.');
+
+  out.unshift(problems.length ? 'PROBLEMS FOUND (' + problems.length + ')' : 'NO PROBLEMS FOUND', ...problems.map((p, i) => ' ' + (i + 1) + '. ' + p), '');
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  return res.status(200).send(out.join('\n'));
+}
+
 async function handler(req, res) {
   // 1) Meta checks the URL once with a GET
   if (req.method === 'GET') {
     const q = req.query || {};
+    if (q.status) { if (!process.env.WA_VERIFY_TOKEN || q.key !== process.env.WA_VERIFY_TOKEN) return res.status(403).send('Forbidden'); return statusPage(res); }
+    log('GET', 'verify attempt ' + (q['hub.verify_token'] === process.env.WA_VERIFY_TOKEN ? 'ok' : 'token did not match'));
     if (q['hub.mode'] === 'subscribe' && process.env.WA_VERIFY_TOKEN && q['hub.verify_token'] === process.env.WA_VERIFY_TOKEN) return res.status(200).send(String(q['hub.challenge'] || ''));
     return res.status(403).send('Forbidden');
   }
@@ -133,19 +191,21 @@ async function handler(req, res) {
   if (secret) {
     const sig = String(req.headers['x-hub-signature-256'] || '');
     const want = 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
-    if (sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return res.status(401).send('Bad signature');
+    if (sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) { log('POST', 'bad signature'); return res.status(401).send('Bad signature'); }
   }
   let body; try { body = JSON.parse(raw.toString('utf8')); } catch (e) { return res.status(400).send('Bad JSON'); }
+  log('POST', 'received from Meta');
   try {
     for (const entry of body.entry || []) for (const ch of entry.changes || []) {
       const v = ch.value || {};
       const names = {}; (v.contacts || []).forEach((c) => { names[c.wa_id] = c.profile && c.profile.name; });
       for (const m of v.messages || []) {
         if (await seenBefore(m.id)) continue;
+        log('message', 'from ' + m.from + ' type ' + m.type);
         await handle(m, names[m.from]);
       }
     }
-  } catch (e) { console.error(e); }
+  } catch (e) { console.error(e); log('ERROR', e.message); }
   return res.status(200).send('OK'); // always 200 so Meta does not retry
 }
 
