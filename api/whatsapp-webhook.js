@@ -180,7 +180,13 @@ async function handler(req, res) {
   // 1) Meta checks the URL once with a GET
   if (req.method === 'GET') {
     const q = req.query || {};
-    if (q.status) { if (!process.env.WA_VERIFY_TOKEN || q.key !== process.env.WA_VERIFY_TOKEN) return res.status(403).send('Forbidden'); return statusPage(res); }
+    if (q.status) {
+      if (!process.env.WA_VERIFY_TOKEN || q.key !== process.env.WA_VERIFY_TOKEN) return res.status(403).send('Forbidden');
+      if (q.subscribe && process.env.WA_TOKEN && process.env.WA_WABA_ID) { // &subscribe=1 connects your Meta app to the WhatsApp account's webhooks
+        try { const r = await fetch('https://graph.facebook.com/v21.0/' + process.env.WA_WABA_ID + '/subscribed_apps', { method: 'POST', headers: { Authorization: 'Bearer ' + process.env.WA_TOKEN } }); log('SUBSCRIBE', r.status + ' ' + (await r.text()).slice(0, 150)); } catch (e) { log('SUBSCRIBE FAILED', e.message); }
+      }
+      return statusPage(res);
+    }
     log('GET', 'verify attempt ' + (q['hub.verify_token'] === process.env.WA_VERIFY_TOKEN ? 'ok' : 'token did not match'));
     if (q['hub.mode'] === 'subscribe' && process.env.WA_VERIFY_TOKEN && q['hub.verify_token'] === process.env.WA_VERIFY_TOKEN) return res.status(200).send(String(q['hub.challenge'] || ''));
     return res.status(403).send('Forbidden');
