@@ -81,10 +81,23 @@ async function postToGroup(text, label) {
 // ---- AI replies (Grok by default; any OpenAI-compatible API works; Claude also works) ----
 const aiOn = () => !!process.env.AI_API_KEY;
 const SYSTEM = process.env.AI_SYSTEM || 'You are the Zanply assistant on WhatsApp. Zanply is a chat app with channels and groups. Reply briefly and clearly in the language the person writes in. Plain text only, no markdown tables. If you are not sure, say so.';
-async function aiReply(userText) {
+let pickedModel = '', modelList = [];
+async function listModels(chatUrl, key) { // ask the provider which models this key may use
+  try {
+    const r = await fetch(chatUrl.replace(/\/chat\/completions\/?$/, '/models'), { headers: { Authorization: 'Bearer ' + key } });
+    const j = await r.json().catch(() => ({}));
+    modelList = ((j && j.data) || []).map((m) => m.id).filter(Boolean);
+  } catch (e) { modelList = []; }
+  return modelList;
+}
+const chatModel = (ids) => { // prefer a normal chat model, skip speech / safety / embedding ones
+  const ok = ids.filter((id) => !/whisper|guard|tts|embed|orpheus|playai|moderation|vision-preview|prompt/i.test(id));
+  return ok.find((id) => /llama.*(instant|8b)/i.test(id)) || ok.find((id) => /llama|grok|gpt|mixtral|gemma|qwen/i.test(id)) || ok[0] || '';
+};
+async function aiReply(userText, retried) {
   const key = process.env.AI_API_KEY;
   const groq = /^gsk_/.test(key || ''); // Groq keys start with gsk_, xAI Grok keys with xai-
-  const model = process.env.AI_MODEL || (groq ? 'llama-3.1-8b-instant' : 'grok-3-mini');
+  const model = process.env.AI_MODEL || pickedModel || (groq ? 'llama-3.1-8b-instant' : 'grok-3-mini');
   const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 25000);
   try {
     let url, headers, payload, pick;
@@ -101,6 +114,9 @@ async function aiReply(userText) {
     }
     const r = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal: ctl.signal });
     const txt = await r.text(); let j = null; try { j = JSON.parse(txt); } catch (e) {}
+    if (!r.ok && !retried && !process.env.AI_MODEL && /model_not_found|does not exist|decommission/i.test(txt)) { // the default model is not available to this key: find one that is, then retry once
+      const pick = chatModel(await listModels(url, key)); if (pick && pick !== model) { pickedModel = pick; log('AI', 'model ' + model + ' not available, using ' + pick); clearTimeout(timer); return aiReply(userText, true); }
+    }
     if (!r.ok) { console.error('AI error', r.status, txt.slice(0, 300)); state.aiErr = r.status + ' ' + txt.slice(0, 200); log('AI FAILED', state.aiErr); return null; }
     state.aiErr = '';
     const out = pick(j); return out ? String(out).trim().slice(0, 1500) : null;
@@ -165,6 +181,7 @@ async function statusPage(res) {
     if (!t) problems.push('The AI call fails: ' + (state.aiErr || 'no answer') + '. Check AI_API_KEY, AI_API_URL and AI_MODEL.');
   } else out.push('  skipped (AI_API_KEY missing)');
 
+  if (modelList.length) out.push('  models your key can use: ' + modelList.slice(0, 20).join(', ') + (pickedModel ? '\n  bot is now using: ' + pickedModel : ''));
   out.push('', 'MESSAGES SEEN BY THIS BOT (newest first, cleared when the server restarts)');
   if (!events.length) out.push('  nothing yet');
   events.forEach((e) => out.push('  ' + e.at + '  ' + e.kind + '  ' + e.info));
